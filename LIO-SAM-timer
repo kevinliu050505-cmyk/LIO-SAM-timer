@@ -1,0 +1,262 @@
+/*
+ * KD-Tree Build + Timing (summary)
+ * --------------------------------
+ * What this program does
+ * - Builds TWO KD-trees (Corner & Surface point clouds), times each build, extracts a compact
+ *   representation of the trees, and writes timings to a CSV file: "KD_tree_log.txt".
+ */
+
+#include <algorithm>
+#include <chrono>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <random>
+#include <string>
+#include <tuple>
+#include <unordered_set>
+#include <vector>
+
+struct PointCompressed {
+    float x{}, y{}, z{};
+    bool operator==(const PointCompressed& o) const {
+        return x == o.x && y == o.y && z == o.z; // exact equality (bitwise)
+    }
+};
+struct PointCompressedHasher {
+    size_t operator()(const PointCompressed& p) const noexcept {
+        // combine hashes of floats (reinterpret bits)
+        auto hf = [](float f) {
+            return std::hash<uint32_t>{}(*reinterpret_cast<uint32_t const*>(&f));
+        };
+        size_t h = hf(p.x);
+        h ^= hf(p.y) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        h ^= hf(p.z) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        return h;
+    }
+};
+
+// ---------------------- Timer ----------------------
+class Timer {
+public:
+    explicit Timer(std::string filename) : filename_(std::move(filename)) {}
+
+    void start(const std::string& phase, const std::string& tag) {
+        if (running_) stop(); // auto-stop previous if left running
+        current_phase_ = phase;
+        current_tag_ = tag;
+        t0_ = Clock::now();
+        running_ = true;
+    }
+
+    void stop() {
+        if (!running_) return;
+        auto dur = std::chrono::duration<double, std::milli>(Clock::now() - t0_).count();
+        entries_.push_back({current_phase_, current_tag_, dur});
+        running_ = false;
+    }
+
+    void writeTimingsToFile() const {
+        std::ofstream ofs(filename_, std::ios::out | std::ios::trunc);
+        if (!ofs) {
+            std::cerr << "Failed to open timing file: " << filename_ << "\n";
+            return;
+        }
+        ofs << "phase,tag,elapsed_ms\n";
+        for (const auto& e : entries_) {
+            ofs << e.phase << "," << e.tag << "," << std::fixed << std::setprecision(3)
+                << e.ms << "\n";
+        }
+        ofs.flush();
+        std::cout << "Wrote timings to " << filename_ << "\n";
+    }
+
+private:
+    using Clock = std::chrono::steady_clock;
+    struct Entry { std::string phase, tag; double ms; };
+
+    std::string filename_;
+    std::vector<Entry> entries_;
+    bool running_ = false;
+    std::string current_phase_, current_tag_;
+    Clock::time_point t0_{};
+};
+
+// ---------------------- KDTree ----------------------
+class KDTree {
+public:
+    // Construct with input points and options
+    KDTree(const std::vector<PointCompressed>& points,
+           std::size_t bucket_size,
+           bool no_duplicates,
+           bool /*respect_something*/ = false)
+        : bucket_size_(bucket_size) {
+        std::vector<PointCompressed> pts = points;
+
+        if (no_duplicates) {
+            std::unordered_set<PointCompressed, PointCompressedHasher> uniq;
+            uniq.reserve(pts.size());
+            std::vector<PointCompressed> dedup;
+            dedup.reserve(pts.size());
+            for (const auto& p : pts) {
+                if (uniq.insert(p).second) dedup.push_back(p);
+            }
+            pts.swap(dedup);
+        }
+
+        points_.swap(pts);
+        if (!points_.empty()) {
+            nodes_.reserve(points_.size() * 2);
+            root_ = build(0, points_.size(), /*depth*/0);
+        }
+    }
+
+    // Gather an example “nodes array” (axis, split) and “buckets array” (leaf points)
+    void gather_nodes_and_buckets(std::vector<float>& nodesArr,
+                                  std::vector<PointCompressed>& bucketArr) const {
+        nodesArr.clear();
+        bucketArr.clear();
+        nodesArr.reserve(nodes_.size() * 2);
+
+        std::vector<int> stack;
+        if (root_ >= 0) stack.push_back(root_);
+        while (!stack.empty()) {
+            int id = stack.back(); stack.pop_back();
+            const Node& n = nodes_[id];
+            // Store axis and split as floats (matches your std::vector<float>)
+            nodesArr.push_back(static_cast<float>(n.axis));
+            nodesArr.push_back(n.split);
+
+            if (n.left == -1 && n.right == -1) {
+                // Leaf: append its bucket points
+                for (std::size_t i = n.start; i < n.start + n.count; ++i)
+                    bucketArr.push_back(points_[i]);
+            } else {
+                if (n.left  != -1) stack.push_back(n.left);
+                if (n.right != -1) stack.push_back(n.right);
+            }
+        }
+    }
+
+private:
+    struct Node {
+        int axis;               // 0=x,1=y,2=z
+        float split;            // split value
+        std::size_t start;      // start index into points_ (for leaf)
+        std::size_t count;      // number of points in leaf
+        int left{-1}, right{-1};
+    };
+
+    int build(std::size_t begin, std::size_t end, int depth) {
+        std::size_t n = end - begin;
+        if (n == 0) return -1;
+
+        if (n <= bucket_size_) {
+            Node leaf{};
+            leaf.axis = depth % 3;
+            leaf.split = 0.0f;
+            leaf.start = begin;
+            leaf.count = n;
+            nodes_.push_back(leaf);
+            return static_cast<int>(nodes_.size() - 1);
+        }
+
+        int axis = depth % 3;
+        auto accessor = [axis](const PointCompressed& p) -> float {
+            return axis == 0 ? p.x : (axis == 1 ? p.y : p.z);
+        };
+
+        std::size_t mid = begin + n / 2;
+        std::nth_element(points_.begin() + begin, points_.begin() + mid, points_.begin() + end,
+                         [&](const PointCompressed& a, const PointCompressed& b) {
+                             return accessor(a) < accessor(b);
+                         });
+        float split = accessor(points_[mid]);
+
+        int self_index = static_cast<int>(nodes_.size());
+        nodes_.push_back(Node{}); // placeholder
+
+        int left  = build(begin, mid, depth + 1);
+        int right = build(mid, end,   depth + 1);
+
+        nodes_[self_index] = Node{axis, split, /*start*/0, /*count*/0, left, right};
+        return self_index;
+    }
+
+    std::size_t bucket_size_;
+    std::vector<PointCompressed> points_;
+    std::vector<Node> nodes_;
+    int root_ = -1;
+};
+
+// ---------------------- Demo / Driver ----------------------
+
+// Generate synthetic data (replace with your real CornerMapDSInput/SurfaceMapDSInput)
+std::vector<PointCompressed> makeCloud(std::size_t n, uint32_t seed, float spread=100.f) {
+    std::mt19937 rng(seed);
+    std::uniform_real_distribution<float> dist(-spread, spread);
+    std::vector<PointCompressed> pts(n);
+    for (auto& p : pts) p = {dist(rng), dist(rng), dist(rng)};
+    return pts;
+}
+
+int main() {
+    constexpr std::size_t BUCKET_SIZE = 32;
+
+    // Replace these with your actual inputs (CornerMapDSInput / SurfaceMapDSInput)
+    std::vector<PointCompressed> CornerMapDSInput  = makeCloud(80'000, 42);
+    std::vector<PointCompressed> SurfaceMapDSInput = makeCloud(120'000, 1337);
+
+    // Outputs to imitate your snippet’s “*DSOutput”
+    std::vector<PointCompressed> CornerMapDSOutput;
+    std::vector<PointCompressed> SurfaceMapDSOutput;
+
+    Timer timer("KD_tree_log.txt");
+
+    // -------- Corner KDTree --------
+    timer.start("CornerTreeBuild", "CornerKDTree");
+    KDTree KdTreeCornerDSInput(CornerMapDSInput, BUCKET_SIZE,
+                               true /* no duplicates */, false /* respect something */);
+
+    std::vector<float> cornerTreeNodesArrDSInput;
+    std::vector<PointCompressed> cornerTreeBucketsArrDSInput;
+
+    KdTreeCornerDSInput.gather_nodes_and_buckets(cornerTreeNodesArrDSInput,
+                                                 cornerTreeBucketsArrDSInput);
+    timer.stop();
+    CornerMapDSOutput = std::move(cornerTreeBucketsArrDSInput);
+
+    // -------- Surface KDTree --------
+    timer.start("SurfaceTreeBuild", "SurfaceKDTree");
+    KDTree KdTreeSurfaceDSInput(SurfaceMapDSInput, BUCKET_SIZE,
+                                true /* no duplicates */, false /* respect something */);
+
+    std::vector<float> surfaceTreeNodesArrDSInput;
+    std::vector<PointCompressed> surfaceTreeBucketsArrDSInput;
+
+    KdTreeSurfaceDSInput.gather_nodes_and_buckets(surfaceTreeNodesArrDSInput,
+                                                  surfaceTreeBucketsArrDSInput);
+    timer.stop();
+    SurfaceMapDSOutput = std::move(surfaceTreeBucketsArrDSInput);
+
+    timer.writeTimingsToFile();
+
+    // Report sizes (like your last two lines)
+    std::size_t CMOSize = CornerMapDSOutput.size();
+    std::size_t SMOSize = SurfaceMapDSOutput.size();
+
+    std::cout << "CornerMapDSOutput size:  " << CMOSize << "\n";
+    std::cout << "SurfaceMapDSOutput size: " << SMOSize << "\n";
+
+    // (Optional) sanity print: first few node records
+    auto show_nodes = [](const std::vector<float>& arr, const char* name){
+        std::cout << name << " nodes (axis, split) first 6 values:\n";
+        for (size_t i = 0; i < std::min<size_t>(arr.size(), 6); i += 2) {
+            std::cout << "  axis=" << arr[i] << " split=" << arr[i+1] << "\n";
+        }
+    };
+    show_nodes(cornerTreeNodesArrDSInput,  "Corner");
+    show_nodes(surfaceTreeNodesArrDSInput, "Surface");
+
+    return 0;
+}
